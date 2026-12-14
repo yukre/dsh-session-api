@@ -62,14 +62,16 @@ function makeRes() {
 function harness(overrides = {}) {
   const calls = []
   const effects = []
+  const modelController = {
+    async catalog() {
+      calls.push(['modelCatalog'])
+      return { groups: [] }
+    },
+  }
   const controller = {
     async list() {
       calls.push(['list'])
       return { items: [{ sessionId: 'session-a', displayTitle: 'A', running: false }] }
-    },
-    async modelCatalog() {
-      calls.push(['modelCatalog'])
-      return { groups: [] }
     },
     async state(request) {
       calls.push(['state', request.sessionId])
@@ -89,7 +91,7 @@ function harness(overrides = {}) {
     },
     async selectModel(request) {
       calls.push(['selectModel', request.provider, request.model])
-      return { selection: { provider: request.provider, model: request.model } }
+      return { selected: { provider: request.provider, model: request.model } }
     },
     async updateQueue(request) {
       calls.push(['updateQueue', request.itemId, request.action])
@@ -102,6 +104,7 @@ function harness(overrides = {}) {
     logger: { info() {}, warn() {} },
     get(name) {
       if (name === 'sessionController') return controller
+      if (name === 'modelController') return modelController
       if (name === 'permissionPresets') return { catalog: () => permissionCatalog }
       if (name === 'commands') {
         return {
@@ -132,7 +135,7 @@ function harness(overrides = {}) {
   }
   apply(ctx, { token: TOKEN, requireLoopback: true, ...overrides })
   const route = effects.find(entry => entry && entry.route)?.route
-  return { route, calls }
+  return { route, calls, controller, modelController }
 }
 
 /**
@@ -429,7 +432,8 @@ test('DELETE queue item reaches updateQueue', async () => {
     headers: { authorization: `Bearer ${TOKEN}` },
   })
   assert.equal(answer.status, 200)
-  assert.ok(calls.some(entry => entry[0] === 'updateQueue' && entry[1] === 'item-1' && entry[2] === 'remove'))
+  assert.ok(calls.some(entry => entry[0] === 'updateQueue' && entry[1] === 'item-1'
+    && entry[2]?.kind === 'remove'))
 })
 
 test('unknown route is 404', async () => {
@@ -518,6 +522,37 @@ test('GET models with format=md renders the catalog', async () => {
   })
   assert.equal(answer.status, 200)
   assert.match(answer.body, /^# 可选模型/)
+})
+
+test('GET models reads the modelController catalog, not the removed session method', async () => {
+  const { route, calls, controller } = harness()
+  controller.modelCatalog = undefined
+  const answer = await call(route, '/session-api/models', {
+    headers: { authorization: `Bearer ${TOKEN}` },
+  })
+  assert.equal(answer.status, 200)
+  assert.ok(calls.some(entry => entry[0] === 'modelCatalog'))
+  assert.equal(JSON.parse(answer.body).ok, true)
+})
+
+test('the route is registered anonymous because the plugin enforces its own token', () => {
+  // DSH 0.2.2+ defaults an undeclared webserver route to `required`, which
+  // rejects every bearer-only caller with a bare 401 before handle() runs.
+  const { route } = harness()
+  assert.equal(route.auth, 'anonymous')
+  assert.equal(route.kind, 'prefix')
+  assert.equal(route.path, '/session-api')
+})
+
+test('POST model maps the current {selected} reply onto `selection`', async () => {
+  const { route } = harness()
+  const answer = await call(route, '/session-api/sessions/session-a/model', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}` },
+    body: { provider: 'magpie', model: 'tencent/hy4std' },
+  })
+  assert.equal(answer.status, 200)
+  assert.deepEqual(JSON.parse(answer.body).selection, { provider: 'magpie', model: 'tencent/hy4std' })
 })
 
 test('GET permissions with format=md renders presets', async () => {
