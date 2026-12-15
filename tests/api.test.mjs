@@ -665,7 +665,7 @@ async function createHarness(overrides = {}) {
 
   const controller = {
     async create(request) {
-      calls.push(['create', request.cwd, request.agentPreset])
+      calls.push(['create', request.cwd, request.agentPreset, request.workspaceId])
       return { sessionId: 'session-new-1', agentPreset: request.agentPreset ?? 'standard' }
     },
     async prompt(request) {
@@ -725,12 +725,41 @@ test('POST /workspaces/:id/sessions creates a session and runs the first task', 
   assert.equal(body.accepted, true)
   assert.equal(body.mode, 'steer')
   assert.equal(body.workspaceId, 'ws-1')
-  // The route canonicalises the directory, so compare against realpath: on
-  // macOS `/var` is a symlink to `/private/var` and the API reports the target.
-  const { realpath: rp } = await import('node:fs/promises')
-  const canonicalRoot = await rp(root)
-  assert.ok(calls.some(c => c[0] === 'create' && c[1] === canonicalRoot))
+  // The route canonicalises the directory and resolves the Workspace, then
+  // hands the Host the workspaceId alone: DSH 0.3's create accepts a Workspace
+  // or a cwd, never both, and the Workspace is what attaches the Session.
+  assert.ok(calls.some(c => c[0] === 'create' && c[3] === 'ws-1' && c[1] === undefined))
   assert.ok(calls.some(c => c[0] === 'prompt' && c[3] === '分析依赖风险'))
+  await frmDir(root, { recursive: true, force: true })
+})
+
+test('POST /workspaces/:id/sessions refuses a workspace whose directory vanished', async () => {
+  const gone = await mkdtemp(join(tmpdir(), 'dsa-gone-'))
+  await frmDir(gone, { recursive: true, force: true })
+  // The createHarness registry keeps one workspace whose path is `root`; a
+  // registry whose get() returns the vanished path must be refused before the
+  // Host would attempt to create under it.
+  const { route, calls } = await createHarness({
+    registry: {
+      list: () => [{ id: 'ws-gone', path: gone, title: 'gone', sessionIds: [] }],
+      get: id => (id === 'ws-gone' ? { id: 'ws-gone', path: gone, title: 'gone', sessionIds: [] } : undefined),
+    },
+  })
+  const answer = await post(route, '/session-api/workspaces/ws-gone/sessions', { text: 'x' })
+  assert.equal(answer.status, 409)
+  assert.equal(JSON.parse(answer.body).code, 'WORKSPACE_PATH_UNUSABLE')
+  assert.equal(calls.filter(c => c[0] === 'create').length, 0)
+})
+
+test('POST /sessions/create still passes cwd and no workspaceId', async () => {
+  const { route, calls, root } = await createHarness()
+  const answer = await post(route, '/session-api/sessions/create', { cwd: root, text: 'hi' })
+  assert.equal(answer.status, 200)
+  const created = calls.find(c => c[0] === 'create')
+  assert.ok(created !== undefined)
+  const { realpath: rp } = await import('node:fs/promises')
+  assert.equal(created[1], await rp(root))
+  assert.equal(created[3], undefined)
   await frmDir(root, { recursive: true, force: true })
 })
 
@@ -2363,4 +2392,130 @@ test('an Origin matching the Host is accepted (the page)', async () => {
     },
   })
   assert.equal(answer.status, 200)
+})
+
+/* ------------------------------------------------------------------ *
+ * DSH 0.3 shapes the host returns today
+ * ------------------------------------------------------------------ */
+
+test('session detail counts a 0.3 inbox split into next-turn and next-step', () => {
+  const session = {
+    sessionId: 'session-inbox',
+    running: false,
+    cwd: '/tmp',
+    projections: {
+      kind: 'sequenced',
+      values: {
+        inbox: {
+          'next-turn': [
+            { id: 'm1', content: [{ type: 'text', text: 'later' }] },
+            { id: 'm2', content: [{ type: 'text', text: 'also later' }] },
+          ],
+          'next-step': [{ id: 'm3', content: [{ type: 'text', text: 'steer' }] }],
+        },
+      },
+    },
+  }
+  const md = renderSessionDetail(session, { running: false, active: false, queue: [] })
+  assert.match(md, /收件箱排队.*3 条/)
+})
+
+test('an empty 0.3 inbox adds no queue line', () => {
+  const session = {
+    sessionId: 'session-inbox-empty',
+    projections: { kind: 'sequenced', values: { inbox: { 'next-turn': [], 'next-step': [] } } },
+  }
+  const md = renderSessionDetail(session, { running: false, active: false, queue: [] })
+  assert.doesNotMatch(md, /收件箱排队/)
+})
+
+test('model catalog renders a 0.3 object default', () => {
+  const md = renderModelCatalog({
+    default: { provider: 'magpie', model: 'tencent/deepseek-v4.1-flash', reasoningEffort: 'max' },
+    groups: [{ id: 'magpie', name: 'Magpie', models: [{ id: 'tencent/deepseek-v4.1-flash', name: 'Flash' }] }],
+  })
+  assert.match(md, /默认模型：`magpie \/ tencent\/deepseek-v4\.1-flash`（推理档位 max）/)
+})
+
+test('a host session/not-found is a 404, not a server fault', async () => {
+  const err = Object.assign(new Error('session "session-missing" not found'), { code: 'session/not-found' })
+  const controller = {
+    async list() { return { items: [] } },
+    async state() { throw err },
+    async projections() { throw err },
+  }
+  let registered
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    get(name) { return name === 'sessionController' ? controller : undefined },
+    inject(names, callback) {
+      callback({
+        effect(fn) { fn() },
+        get: name => ctx.get(name),
+        webServer: { register(r) { registered = r; return () => {} } },
+      })
+    },
+  }
+  apply(ctx, { token: TOKEN, requireLoopback: true })
+  const answer = await call(registered, '/session-api/sessions/session-missing/state', {
+    headers: { authorization: `Bearer ${TOKEN}` },
+  })
+  assert.equal(answer.status, 404)
+  assert.equal(JSON.parse(answer.body).code, 'NOT_FOUND')
+})
+
+test('a stale queue item is a 404 the caller can act on', async () => {
+  const err = Object.assign(new Error('queued item is no longer pending'), { code: 'session/queue-item-not-found' })
+  const controller = {
+    async list() { return { items: [] } },
+    async updateQueue() { throw err },
+  }
+  let registered
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    get(name) { return name === 'sessionController' ? controller : undefined },
+    inject(names, callback) {
+      callback({
+        effect(fn) { fn() },
+        get: name => ctx.get(name),
+        webServer: { register(r) { registered = r; return () => {} } },
+      })
+    },
+  }
+  apply(ctx, { token: TOKEN, requireLoopback: true })
+  const answer = await call(registered, '/session-api/sessions/session-a/queue/item-1', {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${TOKEN}` },
+  })
+  assert.equal(answer.status, 404)
+  assert.equal(JSON.parse(answer.body).code, 'QUEUE_ITEM_NOT_FOUND')
+})
+
+test('a model the host rejects is a 409 with the host message', async () => {
+  const err = Object.assign(new Error('Select an available model before sending a message.'), { code: 'session/model-unavailable' })
+  const controller = {
+    async list() { return { items: [] } },
+    async selectModel() { throw err },
+  }
+  let registered
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    get(name) { return name === 'sessionController' ? controller : undefined },
+    inject(names, callback) {
+      callback({
+        effect(fn) { fn() },
+        get: name => ctx.get(name),
+        webServer: { register(r) { registered = r; return () => {} } },
+      })
+    },
+  }
+  apply(ctx, { token: TOKEN, requireLoopback: true })
+  const answer = await call(registered, '/session-api/sessions/session-a/model', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${TOKEN}` },
+    body: { provider: 'nope', model: 'nope' },
+  })
+  assert.equal(answer.status, 409)
+  assert.equal(JSON.parse(answer.body).code, 'MODEL_UNAVAILABLE')
+  assert.match(JSON.parse(answer.body).message, /available model/)
 })
